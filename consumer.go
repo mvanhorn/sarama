@@ -258,7 +258,9 @@ func (c *consumer) unrefBrokerConsumer(brokerWorker *brokerConsumer) {
 	brokerWorker.refs--
 
 	if brokerWorker.refs == 0 {
-		close(brokerWorker.input)
+		brokerWorker.closeOnce.Do(func() {
+			close(brokerWorker.input)
+		})
 		if c.brokerConsumers[brokerWorker.broker] == brokerWorker {
 			delete(c.brokerConsumers, brokerWorker.broker)
 		}
@@ -432,6 +434,48 @@ func (child *partitionConsumer) sendError(err error) {
 	}
 }
 
+// notifyError is a non-blocking variant of sendError + trigger used by
+// abort(). It avoids blocking abort() if a redispatch is already pending.
+func (child *partitionConsumer) notifyError(err error) {
+	cErr := &ConsumerError{
+		Topic:     child.topic,
+		Partition: child.partition,
+		Err:       err,
+	}
+
+	select {
+	case <-child.dying:
+		// shutdown is already in progress; skip error delivery
+	default:
+		if child.conf.Consumer.Return.Errors {
+			select {
+			case child.errors <- cErr:
+			default:
+				Logger.Printf("consumer/%s/%d dropped error during abort: %s\n", child.topic, child.partition, err)
+			}
+		} else {
+			Logger.Println(cErr)
+		}
+	}
+
+	child.triggerRedispatch()
+}
+
+// triggerRedispatch queues a redispatch signal unless one is already pending.
+// If the child is shutting down, the signal is ignored.
+func (child *partitionConsumer) triggerRedispatch() {
+	select {
+	case <-child.dying:
+		return
+	default:
+	}
+
+	select {
+	case child.trigger <- none{}:
+	default:
+	}
+}
+
 func (child *partitionConsumer) computeBackoff() time.Duration {
 	if child.conf.Consumer.Retry.BackoffFunc != nil {
 		retries := child.retries.Add(1)
@@ -441,10 +485,24 @@ func (child *partitionConsumer) computeBackoff() time.Duration {
 }
 
 func (child *partitionConsumer) dispatcher() {
-	for range child.trigger {
+	defer func() {
+		if child.broker != nil {
+			child.consumer.unrefBrokerConsumer(child.broker)
+		}
+		child.consumer.removeChild(child)
+		close(child.feeder)
+	}()
+
+	for {
 		select {
 		case <-child.dying:
-			close(child.trigger)
+			return
+		case <-child.trigger:
+		}
+
+		select {
+		case <-child.dying:
+			return
 		case <-time.After(child.computeBackoff()):
 			if child.broker != nil {
 				child.consumer.unrefBrokerConsumer(child.broker)
@@ -452,17 +510,16 @@ func (child *partitionConsumer) dispatcher() {
 			}
 
 			if err := child.dispatch(); err != nil {
-				child.sendError(err)
-				child.trigger <- none{}
+				select {
+				case <-child.dying:
+					return
+				default:
+					child.sendError(err)
+					child.triggerRedispatch()
+				}
 			}
 		}
 	}
-
-	if child.broker != nil {
-		child.consumer.unrefBrokerConsumer(child.broker)
-	}
-	child.consumer.removeChild(child)
-	close(child.feeder)
 }
 
 func (child *partitionConsumer) preferredBroker() (*Broker, int32, error) {
@@ -493,6 +550,9 @@ func (child *partitionConsumer) dispatch() error {
 	broker, epoch, err := child.preferredBroker()
 	if err != nil {
 		return err
+	}
+	if broker == nil {
+		return ErrLeaderNotAvailable
 	}
 
 	child.leaderEpoch = epoch
@@ -538,10 +598,8 @@ func (child *partitionConsumer) Errors() <-chan *ConsumerError {
 }
 
 func (child *partitionConsumer) AsyncClose() {
-	// this triggers whatever broker owns this child to abandon it and close its trigger channel, which causes
-	// the dispatcher to exit its loop, which removes it from the consumer then closes its 'messages' and
-	// 'errors' channel (alternatively, if the child is already at the dispatcher for some reason, that will
-	// also just close itself)
+	// this tells the current broker to abandon this child and lets the
+	// dispatcher shut itself down, which eventually closes messages and errors
 	child.closeOnce.Do(func() {
 		close(child.dying)
 	})
@@ -572,6 +630,10 @@ func (child *partitionConsumer) responseFeeder() {
 
 feederLoop:
 	for response := range child.feeder {
+		// capture broker before it can be nilled by the dispatcher
+		// during an abort/redispatch cycle
+		broker := child.broker
+
 		msgs, child.responseResult = child.parseResponse(response)
 
 		if child.responseResult == nil {
@@ -583,14 +645,14 @@ feederLoop:
 		messageSelect:
 			select {
 			case <-child.dying:
-				child.broker.acks.Done()
+				broker.acks.Done()
 				continue feederLoop
 			case child.messages <- msg:
 				firstAttempt = true
 			case <-expiryTicker.C:
 				if !firstAttempt {
 					child.responseResult = errTimedOut
-					child.broker.acks.Done()
+					broker.acks.Done()
 				remainingLoop:
 					for _, msg = range msgs[i:] {
 						child.interceptors(msg)
@@ -600,7 +662,7 @@ feederLoop:
 							break remainingLoop
 						}
 					}
-					child.broker.input <- child
+					broker.input <- child
 					continue feederLoop
 				} else {
 					// current message has not been sent, return to select
@@ -611,7 +673,7 @@ feederLoop:
 			}
 		}
 
-		child.broker.acks.Done()
+		broker.acks.Done()
 	}
 
 	expiryTicker.Stop()
@@ -858,6 +920,7 @@ type brokerConsumer struct {
 	subscriptions    map[*partitionConsumer]none
 	acks             sync.WaitGroup
 	refs             int
+	closeOnce        sync.Once
 }
 
 func (c *consumer) newBrokerConsumer(broker *Broker) *brokerConsumer {
@@ -901,9 +964,15 @@ func (bc *brokerConsumer) subscriptionManager() {
 
 		// drain input of any further incoming subscriptions
 		timer := time.NewTimer(partitionConsumersBatchTimeout)
+		inputClosed := false
 		for batchComplete := false; !batchComplete; {
 			select {
-			case pc := <-bc.input:
+			case pc, ok := <-bc.input:
+				if !ok {
+					inputClosed = true
+					batchComplete = true
+					continue
+				}
 				partitionConsumers = append(partitionConsumers, pc)
 			case <-timer.C:
 				batchComplete = true
@@ -916,6 +985,9 @@ func (bc *brokerConsumer) subscriptionManager() {
 			bc.broker.ID(), len(partitionConsumers))
 
 		bc.newSubscriptions <- partitionConsumers
+		if inputClosed {
+			return
+		}
 	}
 }
 
@@ -948,6 +1020,15 @@ func (bc *brokerConsumer) subscriptionConsumer() {
 
 		bc.acks.Add(len(bc.subscriptions))
 		for child := range bc.subscriptions {
+			select {
+			case <-child.dying:
+				Logger.Printf("consumer/broker/%d closed dead subscription to %s/%d\n", bc.broker.ID(), child.topic, child.partition)
+				delete(bc.subscriptions, child)
+				bc.acks.Done()
+				continue
+			default:
+			}
+
 			if _, ok := response.Blocks[child.topic]; !ok {
 				bc.acks.Done()
 				continue
@@ -971,11 +1052,14 @@ func (bc *brokerConsumer) updateSubscriptions(newSubscriptions []*partitionConsu
 		Logger.Printf("consumer/broker/%d added subscription to %s/%d\n", bc.broker.ID(), child.topic, child.partition)
 	}
 
+	bc.removeDeadSubscriptions()
+}
+
+func (bc *brokerConsumer) removeDeadSubscriptions() {
 	for child := range bc.subscriptions {
 		select {
 		case <-child.dying:
 			Logger.Printf("consumer/broker/%d closed dead subscription to %s/%d\n", bc.broker.ID(), child.topic, child.partition)
-			close(child.trigger)
 			delete(bc.subscriptions, child)
 		default:
 			// no-op
@@ -986,6 +1070,13 @@ func (bc *brokerConsumer) updateSubscriptions(newSubscriptions []*partitionConsu
 // handleResponses handles the response codes left for us by our subscriptions, and abandons ones that have been closed
 func (bc *brokerConsumer) handleResponses() {
 	for child := range bc.subscriptions {
+		select {
+		case <-child.dying:
+			delete(bc.subscriptions, child)
+			continue
+		default:
+		}
+
 		result := child.responseResult
 		child.responseResult = nil
 
@@ -996,7 +1087,7 @@ func (bc *brokerConsumer) handleResponses() {
 					Logger.Printf(
 						"consumer/broker/%d abandoned in favor of preferred replica broker/%d\n",
 						bc.broker.ID(), preferredBroker.ID())
-					child.trigger <- none{}
+					child.triggerRedispatch()
 					delete(bc.subscriptions, child)
 				}
 			}
@@ -1015,7 +1106,7 @@ func (bc *brokerConsumer) handleResponses() {
 			// shut it down and force the user to choose what to do
 			child.sendError(result)
 			Logger.Printf("consumer/%s/%d shutting down because %s\n", child.topic, child.partition, result)
-			close(child.trigger)
+			child.AsyncClose()
 			delete(bc.subscriptions, child)
 		} else if errors.Is(result, ErrUnknownTopicOrPartition) ||
 			errors.Is(result, ErrNotLeaderForPartition) ||
@@ -1026,14 +1117,14 @@ func (bc *brokerConsumer) handleResponses() {
 			// not an error, but does need redispatching
 			Logger.Printf("consumer/broker/%d abandoned subscription to %s/%d because %s\n",
 				bc.broker.ID(), child.topic, child.partition, result)
-			child.trigger <- none{}
+			child.triggerRedispatch()
 			delete(bc.subscriptions, child)
 		} else {
 			// dunno, tell the user and try redispatching
 			child.sendError(result)
 			Logger.Printf("consumer/broker/%d abandoned subscription to %s/%d because %s\n",
 				bc.broker.ID(), child.topic, child.partition, result)
-			child.trigger <- none{}
+			child.triggerRedispatch()
 			delete(bc.subscriptions, child)
 		}
 	}
@@ -1044,19 +1135,18 @@ func (bc *brokerConsumer) abort(err error) {
 	_ = bc.broker.Close() // we don't care about the error this might return, we already have one
 
 	for child := range bc.subscriptions {
-		child.sendError(err)
-		child.trigger <- none{}
+		child.notifyError(err)
 	}
 
+	// close input to stop subscriptionManager, which in turn closes
+	// newSubscriptions so the drain loop below can terminate
+	bc.closeOnce.Do(func() {
+		close(bc.input)
+	})
+
 	for newSubscriptions := range bc.newSubscriptions {
-		if len(newSubscriptions) == 0 {
-			// Take a small nap to avoid burning the CPU.
-			time.Sleep(partitionConsumersBatchTimeout)
-			continue
-		}
 		for _, child := range newSubscriptions {
-			child.sendError(err)
-			child.trigger <- none{}
+			child.notifyError(err)
 		}
 	}
 }
@@ -1122,6 +1212,13 @@ func (bc *brokerConsumer) fetchNewMessages() (*FetchResponse, error) {
 	}
 
 	for child := range bc.subscriptions {
+		select {
+		case <-child.dying:
+			delete(bc.subscriptions, child)
+			continue
+		default:
+		}
+
 		if !child.IsPaused() {
 			request.AddBlock(child.topic, child.partition, child.offset, child.fetchSize, child.leaderEpoch)
 		}

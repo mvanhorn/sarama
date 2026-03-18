@@ -13,6 +13,10 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/rcrowley/go-metrics"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/goleak"
 )
 
 var (
@@ -2142,4 +2146,118 @@ func TestConsumerError(t *testing.T) {
 	if !errors.Is(err, ErrOutOfBrokers) {
 		t.Error("unexpected errors.Is")
 	}
+}
+
+// TestConsumerAbortNoGoroutineLeak verifies that brokerConsumer.abort() does
+// not leak the subscriptionManager goroutine when children are already
+// shutting down or already queued for redispatch.
+func TestConsumerAbortNoGoroutineLeak(t *testing.T) {
+	metrics.UseNilMetrics = true
+	defer func() { metrics.UseNilMetrics = false }()
+
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+	config := NewTestConfig()
+	config.Consumer.Return.Errors = true
+
+	broker0 := NewMockBroker(t, 0)
+	defer broker0.Close()
+
+	broker0.SetHandlerByMap(map[string]MockResponse{
+		"MetadataRequest": NewMockMetadataResponse(t).
+			SetBroker(broker0.Addr(), broker0.BrokerID()).
+			SetLeader("my_topic", 0, broker0.BrokerID()),
+		"OffsetRequest": NewMockOffsetResponse(t).
+			SetOffset("my_topic", 0, OffsetOldest, 0).
+			SetOffset("my_topic", 0, OffsetNewest, 1000),
+	})
+
+	client, err := NewClient([]string{broker0.Addr()}, config)
+	require.NoError(t, err)
+	defer client.Close()
+
+	realBroker := client.Brokers()[0]
+
+	newBrokerConsumer := func(child *partitionConsumer) *brokerConsumer {
+		c := &consumer{
+			client:          client,
+			conf:            config,
+			children:        make(map[string]map[int32]*partitionConsumer),
+			brokerConsumers: make(map[*Broker]*brokerConsumer),
+			metricRegistry:  newCleanupRegistry(config.MetricRegistry),
+		}
+		child.consumer = c
+
+		bc := &brokerConsumer{
+			consumer:         c,
+			broker:           realBroker,
+			input:            make(chan *partitionConsumer),
+			newSubscriptions: make(chan []*partitionConsumer),
+			subscriptions:    map[*partitionConsumer]none{child: {}},
+			refs:             1,
+		}
+		c.brokerConsumers[realBroker] = bc
+		return bc
+	}
+
+	runAbort := func(t *testing.T, bc *brokerConsumer) {
+		t.Helper()
+
+		go withRecover(bc.subscriptionManager)
+
+		done := make(chan struct{})
+		go func() {
+			withRecover(func() {
+				bc.abort(errors.New("broker disconnected"))
+			})
+			close(done)
+		}()
+
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			require.FailNow(t, "abort() did not return; subscriptionManager likely leaked")
+		}
+	}
+
+	t.Run("returns when child is already shutting down", func(t *testing.T) {
+		child := &partitionConsumer{
+			conf:      config,
+			topic:     "my_topic",
+			partition: 0,
+			trigger:   make(chan none, 1),
+			dying:     make(chan none),
+			messages:  make(chan *ConsumerMessage, config.ChannelBufferSize),
+			errors:    make(chan *ConsumerError, config.ChannelBufferSize),
+			feeder:    make(chan *FetchResponse, 1),
+		}
+		close(child.dying)
+		close(child.messages)
+		close(child.errors)
+
+		runAbort(t, newBrokerConsumer(child))
+	})
+
+	t.Run("returns when redispatch is already pending", func(t *testing.T) {
+		child := &partitionConsumer{
+			conf:      config,
+			topic:     "my_topic",
+			partition: 0,
+			trigger:   make(chan none, 1),
+			dying:     make(chan none),
+			messages:  make(chan *ConsumerMessage, config.ChannelBufferSize),
+			errors:    make(chan *ConsumerError, config.ChannelBufferSize),
+			feeder:    make(chan *FetchResponse, 1),
+		}
+		child.trigger <- none{}
+
+		runAbort(t, newBrokerConsumer(child))
+
+		select {
+		case err := <-child.errors:
+			require.EqualError(t, err.Err, "broker disconnected")
+		case <-time.After(5 * time.Second):
+			require.FailNow(t, "abort() did not publish the broker error")
+		}
+	})
 }
